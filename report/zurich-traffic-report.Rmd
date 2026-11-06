@@ -1,0 +1,1482 @@
+---
+title: "A Multivariate Analysis of Zurich Road Traffic Volume in 2024"
+author: "Author: Margarita Arias"
+date: "Date: `r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_float: true
+    toc_depth: 4
+    theme: sandstone
+    code_folding: hide
+    fig_caption: true
+---   
+
+<style>
+body, p {
+  text-align: justify;  
+  font-family: "Helvetica", sans-serif;
+  font-size: 16px;      
+  line-height: 1.6;   
+}
+
+p {
+  hyphens: auto;
+  -webkit-hyphens: auto;
+}
+
+.alert-info {
+  background-color: #fbb1ad;
+}
+</style>
+
+
+```{r knitr-setup, include = FALSE}
+library(knitr)
+knitr::opts_chunk$set(
+  echo = FALSE,        # code hidden by default
+  message = FALSE,     # hide messages (incl. startup msgs if not suppressed)
+  warning = FALSE,     # hide warnings
+  fig.align = "center",
+  out.width = "100%"
+)
+
+options(timeout = 600)
+
+
+# Load packages WITHOUT printing startup messages or warnings
+suppressPackageStartupMessages({
+  suppressWarnings({
+    library(osmdata)
+    library(sf)
+    library(dplyr)
+    library(readr)
+    library(tidyr)
+    library(data.table)
+    library(ggplot2)
+    library(magrittr)
+    library(maptiles)
+    library(tidyterra)
+    library(RColorBrewer)
+    library(leaflet)
+    library(plumber) 
+    library(gridExtra)
+    library(kableExtra)
+  })
+})
+
+```
+
+
+## I. Introduction
+Urban delivery operations within dense city environments are sensitive to short-term traffic conditions. For a delivery company operating in a city such as Zurich, volume affects not only average travel times but also their variability, which influences staffing requirements, vehicle utilization, and the reliability of delivery time windows. Even moderate increases in traffic volume during peak periods can lead to increased delays across multi-stop routes, increasing operational costs and the risk of missed or rescheduled deliveries. Weather conditions further complicate planning, as precipitation or freezing conditions can influence travel behavior and impact network reliability.
+
+This report examines road traffic volume patterns in Zurich in 2024 to generate decision-relevant insights for a delivery company operating within the city. Hourly traffic count data is combined with road data – such as number of lanes and reported speed limits – obtained from OpenStreetMap, and weather data, which includes temperature and precipitation. Finally, calendar data such as weekends and public holidays are added to capture variation patterns in traffic behavior. While traffic volume is not a perfect representative of travel time, it serves as proxy for volume and exposes potential operational risks for urban delivery planning.
+
+This analysis explores data with the aim to provide applicable recommendations. First, intraday and weekly traffic patterns are analyzed to identify peak traffic times. These molds delivery scheduling and provide insights for day-to-day dispatch strategies. Second, we examine the relationship between weather conditions and traffic volume, with particular attention to freezing periods, and assess if weather-dependent operational adjustments need to be accounted for. Third, we seek to leverage road structure to understand impact variability across road types and optimize allocation of delivery activity. Finally, we ran a multiple regression model to measure the impact of temporal, calendar, weather, and infrastructure factors on observed traffic volume patterns, with the objective to observe any potential causality and ideally predict future traffic volume behavior for urban delivery operations in Zurich.
+
+
+
+## II. Data Preparation
+
+The data preparation process focuses on creating a data set with relevant variables to plan urban delivery operations. Traffic, weather, road network, and calendar data originate from different sources and had different structures that we adjusted to standardize data for our analysis. Preparation steps included temporal alignment within data sets, removal of duplicates, handling of missing values, aggregation of data values, and creation of new variables to capture insights such as calendar effects and freezing risk.
+
+
+### A. Raw Data
+
+
+#### 1) Traffic Volume Hourly Data
+
+The data set we imported for this analysis was the Hourly Traffic Count Data provided by the Transportation Services Department available through the City of Zurich open data.^[Source: City of Zurich Open Data Portal.] Hourly traffic vehicle counts are suitable for delivery planning as they align with dispatch cycles and provide insight on volume risks when making route scheduling decisions.
+
+This data set was cleaned first by removing duplicate rows and then creating single traffic count rows for every hour/street/intersection combination to avoid duplicate data that could result in erroneous calculations. 
+```{r Traffic_Volume, include = FALSE, echo = FALSE}
+#1.  Import data source
+url_traffic <- "https://data.stadt-zuerich.ch/dataset/sid_dav_verkehrszaehlung_miv_od2031/download/sid_dav_verkehrszaehlung_miv_OD2031_2024.csv"
+traffic_volume_raw <- fread(url_traffic)
+
+
+#####
+
+
+#2.  Check for any duplicates and remove
+sum(duplicated(traffic_volume_raw)) # 18 duplicates
+traffic_volume_raw <- traffic_volume_raw %>% 
+  distinct()
+# sum(duplicated(traffic_volume_raw)) # New result: 0
+#head(traffic_volume_raw)
+
+
+#####
+
+
+#3. Reduce data set to relevant columns only
+traffic_volume_reduced <- traffic_volume_raw %>% 
+  # Select only the columns relevant for later analysis
+  select(MSID, MSName, ZSID, ZSName, 
+         Achse, EKoord, NKoord, Richtung, 
+         MessungDatZeit, AnzFahrzeuge) %>% 
+  # Rename columns
+  rename(
+    sensor_id = MSID,
+    sensor_name = MSName,
+    intersection_id = ZSID,
+    intersection_name = ZSName,
+    street_name = Achse,
+    direction = Richtung,
+    timestamp = MessungDatZeit,
+    traffic_count = AnzFahrzeuge
+  ) %>% 
+  # Add a date only column for future joins
+  mutate(day = as.Date(timestamp))
+head(traffic_volume_reduced)
+
+# Quick data loss check
+nrow(traffic_volume_raw) - nrow(traffic_volume_reduced) # Result: 0
+# Data type check
+class(traffic_volume_raw) # Result: data.table and data.frame
+
+
+######
+
+
+#4. Checking for missing values to remove them
+colSums(is.na(traffic_volume_reduced)) # 145,453 missing values for traffic_count
+# Excluding missing values from data set as they do not provide any insight.
+# Not setting them to 0 to avoid miscalculation of summary metrics later
+traffic_volume_clean <- traffic_volume_reduced %>% 
+  na.omit() # general na.omit since all NA values are only found in traffic_count
+# New count is lower by the number of missing values
+nrow(traffic_volume_clean) - nrow(traffic_volume_reduced) # Result: - 145,453
+```
+
+After cleaning the data we checked for uniqueness of data. To do this we set all our categorical columns as primary keys to have a single traffic_count value for each record. We encountered a special case for the date 2024-10-27 02:00 which reflects the change from Summer Time (CEST) to Winter Time (CET) in Switzerland.We decided to prioritize having distinct records without compromising the completeness of data. For that, we assumed that this specific timestamp is 120 minutes long instead of 60 minutes long, which, if necessary, would be taken into account for later analysis. The traffic count for this date was summed up in order to have only one date record by street on this day.
+
+```{r Traffic_Uniqueness, include = FALSE, echo = FALSE}
+#1.  Check uniqueness of data
+# Total rows
+nrow(traffic_volume_clean) # Result: 1,654,318 
+# Total unique rows for categorical columns
+nrow(unique(traffic_volume_clean[, !"traffic_count"])) #Result: 1,654,128
+# 190 records with 2+ values
+
+
+#####
+
+
+#2. Understand the nature of the data
+# First we found the index of the duplicate columns using primary keys
+primary_key_columns <- c("sensor_id", "intersection_id",
+             "street_name", "EKoord", "NKoord", "direction", "timestamp")
+duplicates_index <- which(duplicated(traffic_volume_clean[, primary_key_columns, with = FALSE]))
+#View(traffic_volume_clean[duplicates_index,]) # All data is from 2024-10-27 02:00:00
+
+
+
+#####
+
+
+#3. We decided to take the sum of the duplicated values for the sake of data completeness. Since the hour was 120 minutes long, it will be a point of discussion if it comes up later in the analysis 
+traffic_volume <- traffic_volume_clean %>% 
+  group_by(across(-traffic_count)) %>% 
+  summarize(
+    traffic_count = sum(traffic_count)) %>% 
+  ungroup()
+
+nrow(traffic_volume) # 1,654,128
+head(traffic_volume)
+```
+
+We aggregated the data set by street in order to count the traffic volume at an hourly rate but for the entire street rather than at each intersection. This helped us align this data set for later joins with other data sets.
+
+_Note:_ before getting to the final grouped data set, we used the sensor-level data to create a map where we visualized the scope of our analysis.
+```{r Traffic_Aggregate, include = FALSE, echo = FALSE}
+# Aggregate at the street_level
+traffic_volume_agg <- traffic_volume %>%
+  group_by(street_name, direction, timestamp, day) %>%
+  summarise(
+    distinct_sensor_count  = n_distinct(sensor_id),
+    distinct_intersection_count  = n_distinct(intersection_id),
+    total_vehicles = sum(traffic_count, na.rm = TRUE)) %>% 
+  ungroup()
+
+
+# Only 13 streets with 2 intersection/sensor counts out of more than 100. This might be useful for later analysis.
+#traffic_volume_agg %>% 
+ # filter(distinct_sensor_count > 1) %>% 
+  #select(street_name, distinct_sensor_count, distinct_intersection_count) %>% 
+  #distinct() %>% 
+  #print()
+
+# View the result
+head(traffic_volume_agg)
+```
+
+
+
+#### 2) Street Detail Data (**Chapter of Choice: OSM Data**)
+
+For our *Chapter of Choice* we explored OpenStreetMap (OSM) data through the {osmdata} package. We leveraged the [official github source](https://github.com/ropensci/osmdata/blob/main/vignettes/osmdata.Rmd) to learn how to import Zurich streets data and create one of our key data sets for our analysis.^[Source: OpenStreetMap contributors; accessed via the osmdata package.]
+
+Road characteristics such as lane count and speed limit categories serve as proxies for road capacity. These variables provided spatial context that helped us distinguish high-capacity streets, which we deemed relevant for route planning in urban delivery operations.
+
+**Table 1. OSM Zurich Street Network**
+```{r Traffic_OSM, include = TRUE, echo = TRUE, class.source = "fold-show"}
+# 1. First we defined the OSM query to get Zurich roads
+q <- opq(bbox = 'Zurich Switzerland') %>% # based on Line75: https://github.com/ropensci/osmdata/blob/main/vignettes/osmdata.Rmd#L75
+  add_osm_feature(key = 'highway') %>% #Narrow down data to avoid timeout
+  add_osm_feature(key = 'highway',  # Select street values that are relevant for car traffic.
+                  value = c('motorway', 'trunk', 'primary', 'secondary', 
+                            'tertiary', 'residential'))
+
+# 2. To download raw data we use the special features to transform OSM query into object in sf format
+osm_raw <- osmdata_sf(q) 
+# See more: https://docs.ropensci.org/osmdata/reference/osmdata_sf.html
+
+# 3. We narrowed down the data to what is relevant for our analysis
+zurich_street_network_raw <- osm_raw$osm_lines %>% 
+#as per https://github.com/ropensci/osmdata/blob/main/vignettes/osmdata.Rmd#L601 lines contain data for streets
+  select(name, highway, maxspeed, lanes, geometry) %>% # narrow down to relevant columns
+  mutate(
+    speed_limit = parse_number(maxspeed), # update name and convert to numeric
+    lanes_numeric = parse_number(lanes), # convert to numeric
+    length_meters = as.numeric(st_length(geometry)) # used sf method st_length to calculate length of the street in meters
+  )
+
+class(zurich_street_network_raw) # As expected class is "sf". Second class is "data.frame"
+head(as.data.frame(zurich_street_network_raw)) # visualize as second class
+```
+
+After importing the data we had to clean it up. First we dropped all entries without an available "name" (~3%) since they would prove irrelevant for our join later. After understanding the nature of the data we noticed that the streets name often have more than one entry because they are divided by each turn, delimited by the coordinates. For this analysis, we used this data set in two ways:
+
+**1. Complete**: The data set was kept intact to visualize the streets with all their turns and different speed limits over distance in our scope map. 
+
+**2. Aggregated**: The data was later aggregated to create one record per street to be joined with the traffic volume data set discussed above. The method of aggregation for each metric is explained below:
+
+  1. **Geometry**: Continues to be coordinates keeping the beginning and ending point of a street.
+
+  2. **Speed Limit**: We discussed whether to use the maximum, minimum, or average. In the end, we thought that because the data set divides streets into chunks depending on curves, and each of these chunks can have differing speed limits, so a weighted average using the street length was the closest representative of the behavior of speed limit throughout the entire street.
+
+  3. **Lanes**: We followed the same logic as the speed limit. Weighted average of lanes using street length.
+
+  4. **Length_meters**: The sum of all portions of the street giving the total length of the street in meters.
+
+
+```{r Traffic_join, include = FALSE, echo = FALSE}
+head(as.data.frame(zurich_street_network_raw))
+
+# Check for NAs in the data. 
+colSums(is.na(zurich_street_network_raw)) # 456 names have NA values.
+#colSums(!is.na(zurich_street_network_raw)) # 10,380 total names
+
+# Drop NA streets since they won't be relevant for joining to existing street names
+zurich_street_network_raw <- zurich_street_network_raw %>% 
+  filter(!is.na(name)) # filters for the values of name that are not missing
+
+# Aggregation of data set to the name level.
+zurich_street_network_agg <- zurich_street_network_raw %>%
+  group_by(name) %>% 
+  summarise(
+    geometry = st_union(geometry),
+    # Decided to use a weighted average depending on the length of the portion of the street.
+    speed_limit = round(weighted.mean(speed_limit, length_meters, na.rm = TRUE)), 
+    lanes = round(weighted.mean(lanes_numeric, length_meters, na.rm = TRUE)),          
+    total_length = round(sum(length_meters, na.rm = TRUE))
+  ) %>% 
+  mutate(across(where(is.numeric), ~ ifelse(is.infinite(.) | is.nan(.), NA, .))) # converting any -inf or NaN value back to NA
+
+# data set read
+head(as.data.frame(zurich_street_network_agg))
+
+# Baseline missingness in aggregated OSM data BEFORE joining to traffic
+osm_prejoin_na <- sapply(
+  zurich_street_network_agg[c("lanes", "speed_limit")],
+  function(x) sum(is.na(x))
+)
+
+osm_prejoin_n <- nrow(zurich_street_network_agg)
+```
+
+
+
+
+#### 3) Weather Hourly Data
+
+Weather data was incorporated to understand how precipitation and temperature may affect traffic volume in Zurich. The data was obtained from the Federal Office of Meteorollogy and Climatology (MeteoSwiss).^[Source: MeteoSwiss Open Government Data (OGD), hourly weather measurements.] 
+
+We decided to include weather variables to capture environmental conditions that may influence travel behavior and expose weather conditions that are relevant for delivery planning.
+
+```{r Weather, include = FALSE, echo = FALSE}
+weather_url <- "https://data.geo.admin.ch/ch.meteoschweiz.ogd-smn/sma/ogd-smn_sma_h_historical_2020-2029.csv"
+weather_data_raw_unfiltered <- fread(weather_url)
+
+head(weather_data_raw_unfiltered)
+
+weather_data_raw <- weather_data_raw_unfiltered %>% 
+  # Filter for 2024
+  filter(grepl("2024", reference_timestamp ,ignore.case = TRUE)) %>% 
+  # Convert timestamp from chr to actual timestamp
+  mutate(reference_timestamp = as.POSIXct(reference_timestamp, format = "%d.%m.%Y %H:%M"))
+
+head(weather_data_raw)
+```
+
+
+We used metadata from the MeteoSwiss website to make the data more readable as most columns were encoded. While cleaning the metadata we decided to only use precipitation and temperature. For temperature we had two options, temperature at 5 cm above ground and temperature at 2 meters above ground. For this analysis we only took the temperature at 2 meters above ground since our purpose was to differentiate precipitation form (rain or snow). We thought 2 meters is a closer representative of the level when the precipitation hits the cars in the street.
+
+```{r Weather_Metadata, include = FALSE, echo = FALSE}
+# Import metadate from MeteoSwiss (available in Zip file)
+weather_column_names <- read_delim("../data/meteoswiss_parameters.csv", delim = ";") %>% 
+  # Select the relevant columns that will help make the weather raw data readable
+  select(parameter_shortname, parameter_description_en, parameter_group_en, parameter_granularity) %>% 
+  # Filtered for Hourly data and columns for precipitation and temperature
+  filter(parameter_granularity == "H" & parameter_group_en %in% c("Precipitation","Temperature")) %>%
+  # Renamed the relevant columns to avoid spaces and generalize them
+  mutate(parameter_description_en = case_when(
+    parameter_description_en == "Precipitation; hourly total" ~ "Precipitation",
+    parameter_description_en == "Air temperature 2 m above ground; hourly mean" ~ "Temperature_mean",
+    parameter_description_en == "Air temperature 2 m above ground; hourly minimum" ~ "Temperature_min",
+    parameter_description_en == "Air temperature 2 m above ground; hourly maximum" ~ "Temperature_max"
+  )) %>% 
+  # Removed resulting NAs from the temperature at 5 cm above ground
+  filter(!is.na(parameter_description_en))
+head(weather_column_names)
+```
+
+
+Once we filtered the columns from the metadata, we narrowed down our weather_data_raw observations to have only the relevant values for our analysis. We achieved it by creating a long format (pivot_longer) for our raw weather to conduct the join. We later returned the data set to wide format to join to the larger data set. 
+
+**Table 2. Weather Data Long Format**
+```{r Weather_Transformation_long, include = TRUE, echo = TRUE}
+#1.  Transform weather data to long format before joining
+weather_data_long <- weather_data_raw %>% 
+  pivot_longer(cols = -c("station_abbr","reference_timestamp"),
+               names_to = "parameter",
+               values_to = "values")
+
+
+#####
+
+
+#2.  Rename column names with an inner join to keep only the values of the relevant parameters
+weather_data_reduced <- inner_join(weather_data_long, weather_column_names,
+                              by = c("parameter" = "parameter_shortname")) %>% 
+  select(station_abbr, reference_timestamp, parameter_description_en, values) %>% 
+  rename(
+    "weather_station" = station_abbr,
+    "parameter" = parameter_description_en
+  )
+head(weather_data_reduced)
+```
+<div style="clear: both;"></div>
+
+We later returned the data set to wide format to join to the larger data set. 
+
+**Table 3. Weather Data Wide Format (Final)**
+```{r Weather_Transformation_wide, include = TRUE, echo = TRUE}
+#####
+
+
+#3.  Transform data back to wide format to have a single line for timestamp and avoid duplicates on later joins
+weather_data <- weather_data_reduced %>% 
+  pivot_wider(names_from = "parameter",
+              values_from = "values")
+
+
+head(weather_data)
+```
+<div style="clear: both;"></div>
+
+#### 4) Holiday Data 2024
+
+We also imported holiday and school break data to understand how traffic behaves during these days. This data is provided by the Authorities and Politics, School Board, Department of Education and Sport, available through [Zurich's Open Data](https://data.stadt-zuerich.ch/dataset/ssd_schulferien). Since it provided start date and end date for holidays from 2010 to 2029, we filtered the data to 2024 and edited the data such that we got a single table with the entire year of 2024 and whether each day was a [1] weekend, [2] public holiday, or [3] school break.^[Source: Official Swiss public holiday calendars and cantonal school vacation schedules.]
+
+```{r Holiday, include = FALSE, echo = FALSE}
+#1.  Import CSV file
+holidays_raw <- read.csv("../data/holidays_school_breaks.csv", header = TRUE)
+
+
+#####
+
+
+#2. We created a complete 2024 calendar to calculate categorical variables for each day of the year. For this we used a date sequence
+my_calendar <- data.frame(day = seq(as.Date("2024-01-01"), as.Date("2024-12-31"), by = "day")) %>% 
+  mutate(day_num = format(day, "%u"),
+         # Create a weekend flag column
+         is_weekend = ifelse(day_num %in% c("6", "7"), 1, 0)) %>% 
+  select(day, is_weekend)
+#View(my_calendar)
+
+
+#####
+
+
+#3.  Filter holidays to reflect only those of 2024
+holiday_stage <- holidays_raw %>% 
+  # convert date columns to Date format since they are imported as chr
+  mutate(start_date = as.Date(start_date),
+         end_date = as.Date(end_date)) %>% 
+  # filter for 2024 both start and end date for if there is a holiday that spans dates in two different years.
+  filter((start_date >= as.Date("2024-01-01") & start_date <= as.Date("2024-12-31")) | (end_date >= as.Date("2024-01-01") & end_date <= as.Date("2024-12-31")))
+
+#View(holiday_stage)
+
+
+#####
+
+
+#4. Joined the created calendar and the holiday calendar to create Holiday and School Break flags
+holiday_calendar <- left_join(my_calendar, holiday_stage,
+                              # Joined between which created duplicates for each holiday
+                              by = join_by(day >= start_date, day <= end_date)) %>% 
+  select(day, is_weekend, summary) %>% 
+  mutate(
+    # if data is available and it is not school related break then 1
+    is_public_holiday = ifelse(!is.na(summary) & !grepl("^Schulen", summary, ignore.case = TRUE), 1, 0), 
+    # if it is a school related break given the key-word-combination "Ferien" or "schulfrei"
+    is_school_break =  ifelse(grepl("Ferien|schulfrei", summary, ignore.case = TRUE), 1, 0)) %>%
+   # grouping at the day level to remove duplicates
+  group_by(day) %>% 
+  summarise(
+    # Using max so that if any day record has 1 for that day, then it will be reflected
+    is_weekend = max(is_weekend, na.rm = TRUE), 
+    is_public_holiday = max(is_public_holiday, na.rm = TRUE), 
+    is_school_break = max(is_school_break, na.rm = TRUE),)
+
+head(holiday_calendar)
+```
+
+
+### B. Joined Data
+
+Once we had all our data sets cleaned and set to the correct format we checked for overall completeness of data based on the available values in each data set:
+```{r dataset_checks, include = FALSE, echo = FALSE}
+#1. Determine Uniqueness of data
+
+# First we see the scope of streets available from the traffic volume data based on join columnes
+sum(length(unique(traffic_volume_agg$street_name))) # result: 96 different street names
+sum(length(unique(traffic_volume_agg$timestamp))) # result: 8768 unique timestamp values
+sum(length(unique(traffic_volume_agg$day))) # result: 366 days
+
+# Scope of streets available from OSM 
+sum(length(unique(zurich_street_network_agg$name))) # result: 2301 different street names
+
+# Scope of timestamps for weather data
+sum(length(unique(weather_data$reference_timestamp))) # result: 8784 unique timestamps
+
+# Scope of Holiday data
+sum(length(unique(holiday_calendar$day))) # result: 366 days
+```
+
+
+**1. Traffic Data:** 96 different streets, 8768 unique timestamp values, 366 days worth of data
+
+**2. OSM Data:** 2301 distinct street names
+
+**3. Weather Data:** 8784 unique timestamps
+
+**4. Holiday Data:** 366 days worth of data
+
+For the data sets we then calculated the intersection points to understand exclusions:
+```{r Dataset_exclusions, include = FALSE, echo = FALSE}
+#2. Understand data exclusion resulting from joins: 
+
+# Street Exclusions
+osm_streets <- unique(zurich_street_network_raw$name)
+traffic_streets <- unique(traffic_volume_agg$street_name)
+# Check the number of matches by looking at the intersection of names
+street_matches <- intersect(osm_streets, traffic_streets)
+# Calculate the percentage of streets where we have all information available (volume + OSM)
+length(street_matches)/length(traffic_streets) 
+# 81% of streets are accounted for in the OSM data. 
+# This will pose some limitations on data completeness but as a team we
+# decided it was a good coverage to interpret results
+
+
+# Timestamp exclusions
+weather_timestamps <- unique(weather_data$reference_timestamp)
+traffic_timestamps <- unique(traffic_volume_agg$timestamp)
+# Check the number of matches by looking at the intersection of names
+weather_matches <- intersect(weather_timestamps, traffic_timestamps)
+# Calculate the percentage of streets where we have all information available (volume + OSM)
+length(weather_matches)/length(traffic_timestamps) # Result: 99.9% so won't really count as exclusion.
+
+```
+
+
+- Only 81% of streets available in the traffic volume data set have OSM data available. We decided to exclude the 19% of streets without street detail information and continue with the 78 streets that did.
+
+- 99.9% of traffic timestamps are available in the Weather Data.
+
+- 100% of days in Holiday Calendar span traffic volume data set.
+
+Then we joined the data and decided to prioritize data completeness for all records as the amount of data continued to be over one million rows. We proceeded execute inner joining for the other three data sets.
+
+```{r Joining_Dataset_1, include = FALSE, echo = FALSE, results='hide'}
+#3. Join the data
+# Inner joining data sets in order to guarantee completeness of data for each record.
+
+# Traffic Volume + OSM
+traffic_data_stage1 = inner_join(traffic_volume_agg, 
+                                zurich_street_network_agg, 
+                                by = c("street_name" = "name"))
+
+head(traffic_data_stage1)
+
+# Traffic Volume + OSM + Weather
+traffic_data_stage2 <- inner_join(traffic_data_stage1,
+                                 weather_data,
+                                 by = c("timestamp" = "reference_timestamp"))
+
+head(traffic_data_stage2)
+
+# Traffic Volume + OSM + Weather + Holiday
+traffic_data_pre_chars <- inner_join(traffic_data_stage2,
+                                 holiday_calendar,
+                                 by = "day")
+```
+
+
+**Table 4. Head for Final Joined Dataset**
+```{r Joining_Dataset_2, include = TRUE, echo = TRUE}
+# Fix special characters in data
+traffic_data <- traffic_data_pre_chars %>% 
+  mutate(street_name = iconv(street_name, from = "UTF-8", to = "latin1"),
+    street_name = iconv(street_name, from = "latin1", to = "UTF-8"))
+
+str(traffic_data)
+head(traffic_data, n = 20)
+```
+The final joined data set was converted into single dataframe. Each record at the street–day-hour level including temporal (weekday, season), environmental (temperature, precipitation, freezing-risk status), and infrastructure (lane count and speed limit category) attributes.
+
+_Some obervations_:
+* Temporal coverage of the final data set spans the full 2024 calendar year. 
+* Missing values persist only in the OSM attributes lane_count and speed_limit.Because infrastructure attributes are constant at the street level, any missing value propagates across all hourly observations for that street, which explains the large absolute number of missing values observed in the final data set.
+* Duplicate checks confirm that no unintended duplicate records were introduced after final join.
+
+Final data set behaves exactly as expected given the design choices documented earlier with a structure fit for later visualization and modeling.
+
+```{r data_quality, include = FALSE, echo = FALSE, results = 'hide'}
+# Check on total dates
+range(traffic_data$timestamp)
+
+# Check for missing values on critical data
+sapply(
+  traffic_data[c("total_vehicles", "Temperature_mean", "Precipitation")],
+  function(x) sum(is.na(x))
+)
+
+# Check for duplicates (street-hour uniqueness)
+traffic_data %>%
+  count(street_name, direction, timestamp) %>%
+  filter(n > 1) %>%
+  head(10)
+```
+
+## III. Data Analysis
+
+This section interprets hourly traffic volume as a Key Performance Indicator for a delivery company operating within Zurich. 
+
+We start setting the spatial context (where the observations are located), then we understand time patterns (when volume is highest), infrastructure effects (how road structure relate to traffic intensity), and finally weather sensitivity (when traffic behavior might change).
+
+
+### A. Business Questions and Hypotheses
+
+Throughout our analysis we aim to answer questions that can help delivery companies interpret traffic volume in Zurich to plan their routes. We used several visualizations and models to find out which times are the busiest, how weather conditions - like rain or snow - can impact travel behavior, and the effect of road-type on the number of vehicles circulating each street. 
+
+#### 1) Business Questions
+
+**BQ1 (When):** How does traffic volume vary by hour of day and by weekday vs weekend, and which time windows imply the highest productivity?
+
+**BQ2 (Weather):** How should a delivery company shift their delivery plans when it rains or snows?
+
+**BQ3 (Where/Infrastructure):** Would a delivery company benefit from using roads with a specific infrastructure (e.g., speed limit, lane count)?
+
+
+#### 2) Hypotheses
+
+The questions above led us to create the following hypotheses to help provide an informed answer that is backed up with data.
+
+**H1 (Temporal Patterns):** Traffic volume is time-dependent. 
+
+- **H1a:** There exist morning and evening traffic volume peaks.
+
+- **H1b:** Weekdays have higher traffic volumes compared to weekends or holidays.  
+
+- **H1c:** School breaks reduce traffic volume during weekdays.
+
+**H2 (Weather Sensitivity):** Weather variables such as precipitation and temperature reduce traffic volume.  
+
+- **H2a:** Precipitation lowers traffic volume.  
+
+- **H2b:** Effects are stronger when mean temperature is at or below 0°C (freezing-risk).
+
+**H3 (Infrastructure Correlations):** Road infrastructure has an impact on traffic volume.  
+
+- **H3a:** Higher speed limit categories show lower traffic volumes.  
+
+- **H3b:** Streets with less lanes show higher traffic volumes.  
+
+
+### B. Scope of Analysis (MAP)
+
+The results of our analysis is based on ~80 different streets. 
+For all streets we have traffic volume, street detail, weather, and holiday data to report. 
+
+All of our temperature data using recorded values from the SMA Weather Station in Zurich, which is the closest to the city center.
+
+In order to visualize our pool of streets, we created a map where we can visualize the different streets in Zurich, their trajectory, where their traffic sensors are located, their different speeds, and their location relative to the SMA Weather Station.
+```{r scope_map, include = TRUE, echo = TRUE}
+
+# Weather Station -> We got the coordinates from the internet since it was a single point
+weather_station <- data.frame(name = "SMA",lat = 47.378,lon = 8.566) %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326)
+
+# The following code was produced with the aid of Transforming_coordinate_systems_CH.R provided as course material
+zurich_streets <- st_transform(zurich_street_network_raw, crs = 4326) # Transform to coordinates
+# Raw traffic volume data to extract only the streets relevant to the sensor traffic analysis
+traffic_streets <- unique(traffic_volume_raw$Achse)  # Get unique street names
+valid_streets_map <- zurich_streets %>% # Actual filtering of streets
+  filter(name %in% traffic_streets)
+
+# Get the sensors from traffic volume data set. We take distinct since we only need to map it once
+sensors_unique <- traffic_volume_raw %>%
+  distinct(MSID, EKoord, NKoord, .keep_all = TRUE) %>% 
+  filter(!is.na(EKoord), !is.na(NKoord)) #we remove any records with NAs in the coordinates since it doesn't make sense to map
+
+# sensors data is converted into an sf. Coordinates were in Swiss system which means crs = 2056 
+sensors_sf <- st_as_sf(sensors_unique, coords = c("EKoord", "NKoord"), crs = 2056)
+# Because it was in the Swiss system it had to be transformed to match the rest of the map coordinates.
+sensors_sf_transformed <- st_transform(sensors_sf, crs = 4326) 
+
+# Create basemap tiles (keep the SpatRaster object)
+tmp <- capture.output({
+  zurich_map <- get_tiles(
+    x = zurich_streets,
+    provider = "CartoDB.Positron",
+    zoom = 13,
+    crop = TRUE
+  )
+})
+rm(tmp)
+
+# In order to have significantly different (scaled) colors for speed limit we created this mapping which we use later to plot
+custom_colors <- c(
+  "80" = "red",    
+  "60" = "orange",
+  "50" = "blue",
+  "30" = "green"
+)
+
+ggplot() +
+  geom_spatraster_rgb(data = zurich_map) +
+  geom_sf(data = valid_streets_map, aes(color = maxspeed), size = 0.5, alpha = 0.8) + # using maxspeed as it is a string
+  geom_sf(data = sensors_sf_transformed, 
+          shape = 21, fill = "black", size = 1.2) + # adding sensors to the map in black dots
+  geom_sf(data = weather_station, # Adding the weather station into the map
+          fill = "purple",
+          shape = 23, # Changing shape to distinguish from traffic sensors
+          size = 2) + # Making size biger to distinguish from traffic sensors
+  geom_sf_text(data = weather_station, # Adding the wather station name
+               aes(label = name), 
+               nudge_y = 0.004,  # move text so it is not above point
+               nudge_x = -0.004, # move text so it is not above point
+               size = 3, 
+               color = "purple") +
+  
+  scale_color_manual(values = custom_colors) +
+  theme_light() +
+  theme(legend.position = "right") +
+  labs(title = "Figure 1. Zurich Traffic: Streets & Sensors",
+       color = "Speed Limit",
+       x = "Longitude",
+       y = "Latitude")
+```
+<div style="clear: both;"></div>
+
+
+The map above represents all the roads in our final data set, the different speed limits can be identified with differing colors included in the legend, the traffic sensors are represented with black dots, and the SMA Weather Station is represented with a purple diamond.
+
+<div class="alert alert-info"> <strong>Business Relevance</strong>
+
+The map shows the subset of Zurich streets for which we have consistent traffic counts and matching street attributes, alongside the positions of traffic sensors and the SMA weather station used for hourly weather measurements. This figure defines the operational “coverage area” of our analysis. Any recommendations (e.g., peak-hour avoidance, weather contingency) are most reliable for streets within this observed network. However, given the proximity of other roads within Zurich, the behavior of these 80 streets could be proxies for the behavior of streets outside our scope. Delivery companies should use the findings of our analysis primarily for planning routes and delivery windows on streets represented in the sensor network; extending to unobserved streets should be done cautiously.</div>
+
+
+### C. Initial Data Exploration
+
+Before we ran our model we wanted to visualize how specific factors behaved isolated and decide whether they should be factored into our final model.
+
+#### 1) Traffic Patterns
+
+##### _Is there a traffic rhythm in Zurich?_
+
+The visual below aims to showcase temporal rhythms that are directly relevant for delivery planning. The goal is to identify high-volume lower-volume windows across the day.
+```{r traffic_rythm, include = TRUE, echo = TRUE}
+#1. Select the appropriate data from the data set
+hourly_traffic <- traffic_data %>% 
+  # Create a column for hour since the date portion is not relevant for this visual
+  mutate(
+    hour = hour(timestamp),
+    is_weekend = factor(is_weekend, levels = c(0, 1), labels = c("Weekday", "Weekend"))
+  ) %>%
+  # Group by hour
+  group_by(hour, is_weekend) %>%
+  # Get average volume of vehicles
+  summarise(avg_volume = mean(total_vehicles, na.rm = TRUE), .groups = "drop")
+
+
+#####
+
+
+#2. Visualize the data using a line graph. Use the weekend flag to create facets and isolate weekdays vs weekends.
+ggplot(data = hourly_traffic,
+       mapping = aes(y = avg_volume,
+                     x = hour)) +
+  geom_line(alpha = 0.9) +
+  facet_wrap(facets = ~is_weekend) +
+  theme_light()+
+  labs(
+    title = "Figure 2. Average vehicle count per hour across all sensors",
+    x = "Hour",
+    y = "Average Vehicle Count"
+  ) +
+  theme(strip.background = element_rect(fill = "#D7C29E"))
+```
+<div style="clear: both;"></div>
+
+
+As we can observe Zurich's traffic behaves differently depending on the day of the week and a clear pattern can be seen at the hourly level. 
+
+During the *weekdays* peaks can be seen between 06:00-08:00 and 16:00-18:00 which indicate an expected rush-hour traffic spike from getting to and from work/school. A higher peak in the evening can also be indicative of an overlap between commuters and social outings.
+
+However, this behavior is not replicated during *weekends*, where we see more of a parabola, showing that during the weekend, traffic spikes happen at around noon and don't start to fall back down until around 18:00.
+
+
+<div class="alert alert-info"> <strong>Business Relevance</strong>
+
+From the graph above delivery companies can expect higher traffic during weekday peak windows. Therefore, delivery companies should allocate dense delivery routes outside weekday peak windows since higher traffic reduces overall productivity and could potentially increase missed delivery risks. If peak-hour deliveries are unavoidable, companies should plan for lower productivity and try to condense or reduce the number of stops per route to mitigate the impact.</div>
+
+
+##### _Is there a holiday effect?_
+
+After noticing the differences between a weekday and weekend day, we decided to create further distinctions to which type of day it was. This was mostly to understand whether holidays or school breaks have an impact on traffic and whether these should be differentiated when understanding the volume of vehicles on the street.
+
+```{r Analysis_Holiday, include = TRUE, echo = TRUE}
+
+#1. Create new column for different holiday/break cases
+holiday_and_break_data <- traffic_data %>%
+  # Look at the four scenarios which could have differing behavior
+  mutate(day_type = case_when(
+    # Regular day
+    is_school_break == 0 & is_public_holiday == 0 & is_weekend == 0 ~ "Normal Workday",
+    # Regular days when school is off
+    is_school_break == 1 & is_public_holiday == 0 & is_weekend == 0 ~ "School Break",
+    # Simple weekend
+    is_weekend == 1 ~ "Weekend",
+    # Holiday
+    is_public_holiday == 1 ~ "Public Holiday"
+  ))
+
+
+#####
+
+
+#2. Look at hourly patterns
+hourly_holiday_data <- holiday_and_break_data %>%
+  # Add the hour column
+  mutate(hour = hour(timestamp)) %>%
+  # Group by the hour and the type of day
+  group_by(hour, day_type) %>%
+  # Calculate the average volume of vehicles
+  summarise(avg_volume = mean(total_vehicles, na.rm = TRUE))
+
+
+#####
+
+
+#3. Visualize data
+ggplot(hourly_holiday_data, 
+       mapping = aes(x = hour, 
+                     y = avg_volume, 
+                     # get different line colors for the day types
+                     color = day_type)) +
+  geom_line() +
+  theme_light() +
+  labs(
+    title = "Figure 3. Hourly Traffic Volume Comparison by Day Type",
+    x = "Hour",
+    y = "Average Vehicle Count",
+    color = "Day Type"
+  )
+
+```
+
+The graph above shows weekday volume patterns actually behave very similarly regardless of if school is on break or not. The lines appear to behave parallel. This implies that dropping off kids at school or college commuters have an impact on the volume of the traffic. Traffic can be expected to be less intense when these institutions are on break. However, work commuters and social outings can continue to be expected, which implies rush hour will continue to happen.
+
+Holidays and weekends can be clustered on another group. Their lines also appear to behave similarly but it is interesting to see how public holidays have lower overall traffic volume. This could be because a vast majority of businesses are also closed on those days so there is no commute to the supermarket or to shop.
+
+<div class="alert alert-info"> <strong>Business Relevance</strong>
+
+This further distinction is important for delivery companies because they can expect productivity to be slightly higher on weekdays when there is no school. Additionally, they can rely more school district routes on these days since they won't be as congested as when schools are not on break. On the other hand, if they operate on overtime, public holidays could also mean a higher productivity for those who volunteer to work. It is important that they conduct a cost-benefit analysis to see whether the increased productivity on public holidays cover the costs for overtime.</div>
+
+
+##### _How consistent is traffic behavior by day type?_
+
+We further analyzed traffic volume by creating a chart comparing traffic volume for rush hour and traffic times using a logarithmic scale. We also accounted for the different day types (regular weekday, school-break weekday, public holiday, weekend). This allowed us to visually silence the noise from outlier data points and facilitate the assessment of traffic volume while discovering different behavior patterns by the type of the day.
+
+To do so we created the following variables:
+*day_type*:
+1. Normal Workday: weekday when school is also happening.
+2. School Break Workday: weekdays when schools are in break.
+3. Weekend: regular weekends
+4. Public Holiday: days when there is a public holiday regardless of the day of the week.
+
+*hour_group*:
+1. Peak: For Normal Workday and School Break Wordkay these hours include 07:00 - 09:00 and 16:00 to 18:00. For weekends and public holidays these hours include 15:00 - 18:00.
+2. Off-Peak: Hours outside the peak intervals respective for each day_type.
+
+```{r violin_peak_offpeak_by_daytype, include = TRUE, echo = TRUE}
+
+#1. prepare dataset
+violin_df <- traffic_data %>%
+  # create hour, day, and peak flags
+  mutate(
+    hour = hour(timestamp),
+    day_type = case_when(
+      # Regular day
+      is_school_break == 0 & is_public_holiday == 0 & is_weekend == 0 ~ "1. Normal Workday",
+      # Regular days when school is off
+      is_school_break == 1 & is_public_holiday == 0 & is_weekend == 0 ~ "2. School Break Workday",
+      # Simple weekend
+      is_weekend == 1 ~ "3. Weekend",
+      # Holiday
+      is_public_holiday == 1 ~ "4. Public Holiday"),
+    hour_group = case_when(
+      # Regular and School break
+      day_type %in% c("1. Normal Workday","2. School Break Workday") & hour %in% c(7,8,9,16,17,18) ~ "Peak",
+      day_type %in% c("1. Normal Workday","2. School Break Workday") & !(hour %in% c(7,8,9,16,17,18)) ~ "Off-Peak",
+      # Weekend and public holiday
+      day_type %in% c("3. Weekend","4. Public Holiday") & hour %in% c(15,16,17,18) ~ "Peak",
+      day_type %in% c("3. Weekend","4. Public Holiday") & !(hour %in% c(15,16,17,18)) ~ "Off-Peak"))
+
+
+#####
+
+
+#2. Visualize using violin and boxplot
+ggplot(violin_df, aes(x = hour_group, y = total_vehicles)) +
+  geom_violin(trim = TRUE, alpha = 0.6) +
+  geom_boxplot(width = 0.12, outlier.alpha = 0.03) +
+  facet_wrap(~day_type) +
+  scale_y_log10() +
+  theme_light()+
+  labs(
+    title = "Figure 4. Traffic distribution: peak vs off-peak (log scale)",
+    x = "",
+    y = "Hourly traffic volume (log10 scale)"
+  ) +
+  theme(strip.background = element_rect(fill = "#D7C29E"))
+```
+
+<div style="clear: both;"></div>
+
+After accounting for scale effects we can see that during [1] _Regular Workdays_ the peak hour box plot and violin are very tightly concentrated on a higher volume values. This indicates that the traffic volume is much higher for peak hours and this is a consistent behavior across data points collected. This means morning and evening rush-hour are an expected phenomenon to occur during regular weekdays. 
+
+During [2] _School Break Workdays_ the traffic behavior remains unchanged in that peak hour continues to occur, however it can be seen from the violin shape that for school breaks it smoothed out. This could imply that school contributes to the intensity of the volume by adding an extra "traffic type" into the morning/evening peaks other than simple work commute.
+
+For [3] _Weekends_ and [4] _Public Holidays_, the consistency of peak hours is also reflected on their wide violin shapes and their concentrated box plots. It can be seen that for these two day types, their box plots lie further down than for the other two groups, which indicates that lower traffic during these days is consistent throughout the entire year. The weekend bumps versus the smooth line for the public holidays represent weekend traffic as being more fragmented, where Zurich can have the supermarket commuters, vs the movies commuters, vs the sports commuters that go out at different times of the day vs a more uniform behavior during public holidays where as much outings are more limited given that stores are closed.
+
+
+<div class="alert alert-info"> <strong>Business Relevance</strong>
+
+Figure 4 gives weight to what figures 2 and 3 implied. What delivery companies can extract from this visual is the consistency in which they can expect these behaviors on the road. While there might be days where other events such as road construction, traffic accidents, or concerts might impact traffic behavior, these visuals allows them to expect rush hour to be a regular phenomenon to account for in their delivery schedule planning.</div>
+
+
+
+##### _What are the top 10 busiest streets in Zurich measured based on average traffic volume?_
+
+We also wanted to see what the most congested streets were in order to provide a better picture to delivery companies of which streets to avoid during peak hour if possible.
+
+
+```{r traffic_top_streets_bar_wd, include = TRUE, echo = TRUE, fig.height=4.5, fig.width=8}
+#1. Create the dataset necessary to visualize
+top_streets_wd <- traffic_data %>% 
+  # First we filter out the days and hours that are not relevant
+  filter(hour(timestamp) %in% c(6,7,8,9,10,11,12,13,14,15,16,17,18,19) & is_weekend == 0) %>% 
+  # First we group by the relevant comparison points
+  group_by(street_name) %>% 
+  # Then we look at the mean value for traffic volume
+  summarise(mean_volume = mean(total_vehicles, na.rm = TRUE)) %>% 
+  # Arrange them in descending order to capture highest average traffic on the first rows.
+  arrange(desc(mean_volume)) %>% 
+  # Only keep the top 10
+  slice_head(n = 10)
+
+ggplot(top_streets_wd, aes(x = reorder(street_name, mean_volume), y = mean_volume)) +
+  geom_col(fill = "#fbb1ad") +
+  coord_flip() +
+  theme_light()+
+  labs(
+    title = "Figure 5. Top 10 streets by average traffic volume - Weekdays",
+    x = NULL,
+    y = "Avg vehicles/hour"
+  )
+```
+<div style="clear: both;"></div>
+
+```{r traffic_top_streets_bar_we, include = TRUE, echo = TRUE, fig.height=4.5, fig.width=8}
+#1. Create the dataset necessary to visualize
+top_streets_we <- traffic_data %>% 
+  # First we filter out the days and hours that are not relevant
+  filter(hour(timestamp) %in% c(6,7,8,9,10,11,12,13,14,15,16,17,18,19) & is_weekend == 1) %>% 
+  # First we group by the relevant comparison points
+  group_by(street_name) %>% 
+  # Then we look at the mean value for traffic volume
+  summarise(mean_volume = mean(total_vehicles, na.rm = TRUE), mean_lanes = mean(lanes)) %>% 
+  # Arrange them in descending order to capture highest average traffic on the first rows.
+  arrange(desc(mean_volume)) %>% 
+  # Only keep the top 10
+  slice_head(n = 10)
+
+ggplot(top_streets_we, aes(x = reorder(street_name, mean_volume), y = mean_volume)) +
+  geom_col(fill = "#84d9dd") +
+  coord_flip() +
+  labs(
+    title = "Figure 6. Top 10 streets by average traffic volume - Weekends",
+    x = NULL,
+    y = "Avg vehicles/hour"
+  ) +
+  theme_light()
+```
+<div style="clear: both;"></div>
+
+The two visuals above represent the highest congested streets for Zurich during the weekdays and the weekends. It can be seen that Rosengartenstrasse is consistently the most congested regardless of the type of day. Eight out of the nine remaining streets are among the top ten for both weekdays and weekends. Their volume is lower (as expected) and the order is different. It is interesting to see that Schimmelstrasse becomes one of the top ten congested routes during the weekend while during the week Bellerivestrasse takes it's place at 9th position.
+
+```{r top_10_map, include = TRUE, echo = TRUE, fig.height=4.5, fig.width=8}
+
+reduced_zurich_map <- valid_streets_map %>% 
+  filter(name %in% c("Bellerivestrasse","Schimmelstrasse"))
+
+ggplot() +
+  geom_spatraster_rgb(data = zurich_map) +
+  geom_sf(data = reduced_zurich_map, aes(color = name), size = 0.5, alpha = 0.8) + # using maxspeed as it is a string
+  theme_light() +
+  theme(legend.position = "right") +
+  labs(title = "Figure 7. Bellerivestrasse vs Schimmelstrasse",
+       color = "Street Name",
+       x = "Longitude",
+       y = "Latitude")
+```
+This makes sense as Bellerivestrasse seems to be a connection street between the city center where a person could work and lake neighboring areas where people live. 
+
+<div class="alert alert-info"> <strong>Business Relevance</strong>
+
+The streets above can indicate delivery companies which roads to avoid if they are not necessary in their routes. Especially during peak hours. These could be the delivery routes that they intentionally plan between the 19:00 - 05:00 window in order to avoid the highest volume points in the city both during the week and the weekend. These streets should be prioritized to be covered outside of peak traffic hours.</div>
+
+
+#### 2) Infrastructure effects
+
+_Is the volume correlated with the number of lanes?_
+
+Traffic volume, as we have seen before has a behavior shaped by time, however, we wanted to see whether the capacity of the street can also have an impact on the number of cars that can transit a road on an hourly basis. 
+To understand this relationship we took a weekday/time where we know traffic is "congested" and decided to measure the correlation between the number of lanes and the total volume of traffic. In order to do this we took the different streets and looked at their number of lanes vs their maximum volume in a given weekday and visualized it with a scatter plot with a regression line. We included only peak times since these appeared to be the most relevant to plan around.
+
+```{r Analysis_Infrastructure, include = TRUE, echo = TRUE}
+#1. Gather the relevant data
+lanes_data <- traffic_data %>% 
+  # First we add the hourly column
+  mutate(hour = hour(timestamp)) %>% 
+  # Then we narrow down to only representative times in order to avoid cluttering
+  filter(hour %in% c(7,8,9,16,17,18)) %>% 
+  # Later group by the street name, lane number, and hour
+  group_by(street_name, lanes, hour) %>% 
+  # Then we calculate the maximum volume capacity, this should 
+  summarise(max_volume = max(total_vehicles, na.rm = TRUE))
+
+
+#####
+
+
+#2. Visualize the data
+ggplot(data = lanes_data,
+       mapping = aes(x = lanes,
+                     y = max_volume)) +
+  geom_point() +
+  theme_light() +
+  facet_wrap(facets = ~hour) +
+  geom_smooth(method = "lm",
+              color = "#84d9dd") +
+  labs(title = "Figure 8. Vehicle Volume by Lanes - Peak Hour Panels",
+       x = "Lanes",
+       y = "Vehicle Volume",
+       color = "Hour") +
+  theme(strip.background = element_rect(fill = "#D7C29E"))
+
+```
+<div style="clear: both;"></div>
+
+
+After plotting the data, it is clear that the higher the number of lanes doesn't necessarily mean the higher the volume of the traffic. This could be due to the fact that traffic volume is not always about the capacity of the street but can be due to location. For example, the highway could have four lanes and be free of cars, however, a two way street in the middle of the city center could be at capacity, reflecting a higher volume of cars. This means that in Zurich traffic volume does not necessarily increase because of the number of lanes, but because of where the people need to go and when they need to get there.
+What we understood from visualizing the infrastructure effect is that infrastructure alone does not intuitively predict the behavior of traffic, which is why it is good we brought other factors into our analysis. 
+
+<div class="alert alert-info"> <strong>Business Relevance</strong>
+
+The relationship between lane count and traffic volume seems to be weak and inconsistent across streets and hours. This means that delivery companies shouldn't assume that larger roads with more lanes are automatically faster. Traffic depends more on demand and this can be affirmed by the patterns we found in section 1.</div>
+
+_Is the volume correlated with the speed limit?_
+
+The same analysis was conducted for the speed limit:
+```{r Analysis_Infrastructure_speed_limit, include = TRUE, echo = TRUE}
+#1. Gather the relevant data
+speed_data <- traffic_data %>% 
+  # First we add the hourly column
+  mutate(hour = hour(timestamp)) %>% 
+  # Then we narrow down to only representative times in order to avoid cluttering
+  filter(hour %in% c(7,8,9,16,17,18)) %>% 
+  # Later group by the street name, lane number, and hour
+  group_by(street_name, speed_limit, hour) %>% 
+  # Then we calculate the maximum volume capacity, this should 
+  summarise(max_volume = max(total_vehicles, na.rm = TRUE))
+
+
+#####
+
+
+#2. Visualize the data
+ggplot(data = speed_data,
+       mapping = aes(x = speed_limit,
+                     y = max_volume)) +
+  geom_point() +
+  theme_light() +
+  facet_wrap(facets = ~hour) +
+  geom_smooth(method = "lm",
+              color = "#84d9dd",   # This is the pastel blue
+              fill = "#d1dce0") +
+  labs(title = "Figure 9. Vehicle Volume by Speed Limit - Peak Hour Panels",
+       x = "Speed Limit",
+       y = "Vehicle Volume",
+       color = "Hour") +
+  theme(strip.background = element_rect(fill = "#D7C29E"))
+
+```
+It was interesting to see that the speed limit actually has a slight positive correlation with the volume of cars. Furthermore, the distribution of the data seems to be concentrated at the 50 kmp point. This is because most streets in Zurich have the speed limit of 50. This insight needs to be interpreted carefully because speed has a direct influence in the hourly capacity of a road. If a street has a 30 kmph speed limit vs an 80 kmph speed limit, the volume capacity is higher for the one with 80, which means that many more cars can cross that street in the same amount of time. This is why this indirect assumption of higher volume = higher congestion cannot be immediately assumed.
+
+
+#### 3) The Weather Factor
+
+##### _Do people avoid going out in the street when it rains or snows?_
+
+Whether traffic increases or decreases because of rain or snow is something that we assumed from the beginning of the analysis. In order to understand the behavior we decided to use a polar clock plot to help us visualize at an hourly basis how the volume of traffic behaves on days when there is precipitation vs days when there is not. On top of that we wanted to see if the behavior was more drastic for days when it snows vs simple rain.
+
+For delivery planning, the key question is whether a company should have operational contingencies based on weather and which conditions warrant them.
+
+```{r Analysis_Weather, include = TRUE, echo = TRUE}
+# 1. Gather data
+precipitation_hourly_data <- traffic_data %>%
+  # First we create an hour column based on timestamp,then we determine whether there was rain/snow or it was clear
+  mutate(hour = hour(timestamp),
+         weather_condition = ifelse(Precipitation > 0, "Precipitation", "Clear")) %>%
+  # Then we group at the hourly level and on the weather condition
+  group_by(hour, weather_condition) %>%
+  # Then we look at the average traffic volume
+  summarise(average_traffic_volume = mean(total_vehicles, na.rm = TRUE))
+
+
+#####
+
+
+# 2. Then we visualize using a polar clock plot
+ggplot(data = precipitation_hourly_data,
+       mapping = aes(x = hour, 
+                     y = average_traffic_volume, 
+                     fill = weather_condition)) +
+  # Use geom_area to create the 'wings' of the clock
+  geom_area(position = "identity", alpha = 0.6) + 
+  coord_polar(start = 0) + 
+  theme_light()+
+  labs(
+    title = "Figure 10. Traffic Volume during Clear hours vs Rainy/Snowy Hours",
+    fill = "Weather Condition"
+  )
+```
+<div style="clear: both;"></div>
+
+The first round of this visual shows variance between clear days and precipitation and actually demonstrates that during the morning if it rains or snows there is more volume of cars vs in the evening if it is clear the volume is higher. This could imply that the amount of precipitation impact on commuter behavior might be related to whether it is paired with daylight conditions or not. The most obvious explanation could be that in days of rain, people prefer to get their errands done in the morning to avoid driving while it is raining and it is dark, where street conditions are more prone to accidents.
+
+<div class="alert alert-info"> <strong>Business Relevance</strong>
+
+From this visual we could recommend delivery companies to have contingent plans (such as buffer times or adjusted routes) for when it rains in the morning. This is because during rainy season, the traffic in the morning can be expected to increase versus when it doesn't rain. If the conditions and infrastructure of their trucks allow for it, they should also plan to deliver more on nights when it rains, as commuter behavior is affected and it seems that the average Zurich inhabitant prefers to stay at home these days.</div>
+
+
+##### _Seasonality_
+
+Since we still had many more questions about the behavior of the data we decided to continue breaking it down, taking into account seasonality and temperature.
+
+First for seasonality we created a new breakdown for Winter (December, January, February), Spring (March, April, May), Summer (June, July, August), and Fall (September, October, November). 
+```{r Analysis_Seasonality, include = TRUE, echo = TRUE}
+#1. Gather data
+precipitation_seasonal_data <- traffic_data %>%
+  # First we create an hour column based on timestamp,then we determine whether there was rain/snow or it was clear
+  mutate(hour = hour(timestamp),
+         weather_condition = ifelse(Precipitation > 0, "Precipitation", "Clear"),
+         month = month(timestamp),
+         season = case_when(
+           month %in% c(12,1,2) ~ "Winter",
+           month %in% c(3,4,5) ~ "Spring",
+           month %in% c(6,7,8) ~ "Summer",
+           month %in% c(9,10,11) ~ "Fall"
+         )) %>%
+  # Then we group at the hourly level and on the weather condition
+  group_by(hour, weather_condition, season) %>%
+  # Then we look at the average traffic volume
+  summarise(average_traffic_volume = mean(total_vehicles, na.rm = TRUE))
+
+
+#####
+
+
+#2. Visualize
+ggplot(data = precipitation_seasonal_data,
+       mapping = aes(x = hour, 
+                     y = average_traffic_volume, 
+                     fill = weather_condition)) +
+  # Use geom_area to create the 'wings' of the clock
+  geom_area(position = "identity", alpha = 0.6) + 
+  coord_polar(start = 0) + 
+  facet_wrap(facets = ~season) +
+  theme_light() + 
+  labs(
+    title = "Figure 11. Traffic Volume during Clear hours vs Rainy/Snowy Hours",
+    fill = "Weather Condition"
+  ) +
+  theme(strip.background = element_rect(fill = "#D7C29E"))
+```
+<div style="clear: both;"></div>
+
+Adding the seasonality gives one interesting insights for each season:
+- During fall if it rains in the evening people are less likely to go out, meaning that rain might be a factor affecting their behavior. In the morning they tend to go out more if it rains. 
+- During spring overall it seems like the people in Zurich go out in traffic more if it rains, except for a small window at night.
+- During summer, in the mornings traffic is heavier if it is clear as well as between 18:30 - 20:00.
+- During winter it seems that overall traffic volume is lower for days when there is precipitation except for a short window in the morning. The impact is lower than for every other season.
+
+However, this data seems incomplete without knowledge of precipitation levels during that time. As there could be a confounding effect on the amount of days it rains vs not.
+
+```{r Analysis_Seasonality_Rain, include = TRUE, echo = TRUE}
+
+#1. Create dataset
+precipitation_days_seasonal_data <- traffic_data %>%
+  mutate(
+    # get only day to avoid double counting with hour
+    date = as.Date(timestamp),
+    # create season flag
+    month = month(timestamp),
+    season = case_when(
+      month %in% c(12,1,2) ~ "Winter",
+      month %in% c(3,4,5) ~ "Spring",
+      month %in% c(6,7,8) ~ "Summer",
+      month %in% c(9,10,11) ~ "Fall"
+    )
+  ) %>%
+  # Get only the times when there was precipitation
+  filter(Precipitation > 0) %>%
+  group_by(season) %>%
+  summarise(
+    # count the total number of days it rained (since we filtered above)
+    total_rainy_days = n_distinct(date), 
+    # get the average precipitation
+    average_precipitation = mean(Precipitation, na.rm = TRUE)
+  )
+
+ggplot(precipitation_days_seasonal_data, aes(x = season)) +
+  geom_col(aes(y = total_rainy_days), fill = "#84d9dd") +
+  geom_line(aes(y = average_precipitation*10, group=1), color = "#fbb1ad", size = 1.2) +
+  geom_point(aes(y = average_precipitation*10), color = "#fbb1ad", size = 3) +
+  scale_y_continuous(
+    name = "Total Rainy Days",
+    sec.axis = sec_axis(~./10, name = "Average Precipitation (mm)")
+  ) +
+  labs(title = "Figure 12. Rainy Days and Average Precipitation by Season") +
+  theme_light()
+```
+<div style="clear: both;"></div>
+
+The visual above helps us understand the seasonal behavior better. Since each season has around 90 total days in the season, the spring behavior above can be better understood, since more than half of the days in the season there is precipitation, it is evident that during this month there would be more traffic on average throughout the entire season. Because daylight is more consistent than in the fall, it can be expected that during the fall when the rainy days are even more but the days are shorter, most of the rainy traffic will be concentrated in the morning. 
+
+<div class="alert alert-info"> <strong>Business Relevance</strong>
+
+For a delivery company planning around traffic volume, the time of the year will become indicative of higher or lower intensity. It is clear that precipitation affects commuter behavior differently during the different times of the year and planners should take this into account. It is not only a matter of if it is raining, it is a matter of whether this is the normal pattern for the season and whether there are other conditions, such as daylight, that might influence if people stay home and therefore create a smoother ride for the delivery truck.</div>
+
+
+##### _Snow_
+
+Finally to understand if snow has a different impact than rain we created the following visuals. 
+Since we had min-temperature, mean-temperature, and max-temperature in our data set we decided to visualize all three of them using a function. After noticing they all behaved almost identical, we chose to drop the min and max values and we kept only the mean temperature for our regression model later.
+
+```{r Analysis_Snow, include = FALSE, echo = FALSE}
+# We created a function to run for minimum, mean, and max temperature to see if there would be any difference.
+
+#1. Define function
+create_snow_weather_clock <- function(facet_variable) {
+
+  #1.1 Within the function Gather the data  
+  precipitation_snow_data <- traffic_data %>%
+    mutate(
+      hour = hour(timestamp),
+      weather_condition = ifelse(Precipitation > 0, "Precipitation", "Clear"),
+      # We create a status label based on your facet_variable input
+      snow_status = ifelse({{facet_variable}} <= 0, "Temperature below 0", "Temperature above 0")
+    ) %>%
+    group_by(hour, weather_condition, snow_status) %>%
+    summarise(average_traffic_volume = mean(total_vehicles, na.rm = TRUE), .groups = "drop")
+  
+  
+  #1.2 Within the function visualize the data
+  ggplot(data = precipitation_snow_data,
+         mapping = aes(x = hour, 
+                       y = average_traffic_volume,
+                       fill = weather_condition)) +
+    # Use geom_area to create the 'wings' of the clock
+    geom_area(position = "identity", alpha = 0.6) + 
+    coord_polar(start = 0) + 
+    facet_wrap(vars(snow_status)) +
+    # Styling for a cleaner look
+    theme_minimal() +
+    theme(axis.title.y = element_blank()) + 
+    labs(
+      title = "Figure 13. Traffic Volume during Clear hours vs Rainy/Snowy Hours",
+      fill = "Weather Condition",
+      x = "Hour of Day"
+    )
+}
+```
+
+
+```{r Analysis_Snow_Min, include = FALSE, echo = FALSE}
+# Minimum Temperature:
+s_min <- create_snow_weather_clock(Temperature_min)
+```
+
+
+
+```{r Analysis_Snow_Mean, include = FALSE, echo = FALSE}
+# Mean Temperature:
+
+s_mean <- create_snow_weather_clock(Temperature_mean)
+```
+
+
+
+```{r Analysis_Snow_Max, include = FALSE, echo = FALSE}
+# Max Temperature:
+
+s_max <- create_snow_weather_clock(Temperature_max)
+
+grid.arrange(s_min, s_mean, s_max, ncol = 2, nrow = 2)
+```
+
+
+```{r Analysis_Snow_Mean1, include = TRUE, echo = TRUE}
+# Mean Temperature:
+
+create_snow_weather_clock(Temperature_mean)
+```
+<div style="clear: both;"></div>
+
+
+With the mean temperature values we observe in the plot above, we can see that when the temperature is above 0, the behavior of traffic for clear days differs slightly from rainy days, which means rain is less likely to change the plan of commuters. However, when the temperature is below 0, we see a greater discrepancy between the two areas. This means that when it snows, especially, during hours where there is no sunlight, Zurich drivers reduce their use of vehicles. They could chose to stay at home or decide to take the train. It is interesting to see that during daylight hours, however, traffic volume increases which can indicate that commuters take a precaution measure by running errands or commute to and from work when there is daylight.
+
+<div class="alert alert-info"> <strong>Business Relevance</strong>
+
+Delivery companies should have tiered weather contingency plans, one for re-adjusting when raining and one when re-adjusting when snowing. Rain might not reduce the overall volume of traffic by much but if a delivery company has the right infrastructure, they could increase their delivery volumes on snowy nights. However, snow conditions could also impact their speed and productivity should not be overstated.</div>
+
+
+## IV. The Multiple Regression Model
+
+Based on our data explorations we decided to modify our final table:
+
+1. Add an hour column to act as a factor since traffic is directly influenced by the time of the day.
+
+2. Removed the minimum and maximum components for temperature given the overall behavior of traffic is almost identical making the mean an excellent middle point to model the temperature change behavior.
+
+3. Included a snow_status column given precipitation impact on traffic was different when it snowed vs simply rain. 
+
+4. Added season given a different traffic behavior was evidently seen for different seasons.
+
+5. Lanes and speed limit are included in the model to assess whether they have a significant effect on traffic volume or not.
+
+With the final data set we decided to model traffic volume behavior with a multiple linear regression.This model allowed us to understand the impact of each dependent variable on the traffic volume isolated from the others. We created a relationship that calculates total_vehicles or Traffic Volume as a function of different infrastructure, time, and weather factors:
+
+
+$$\text{Total Vehicles} = \beta_0 + \beta_1(\text{Hour}) + \beta_2(\text{is_weekend}) + \beta_3(\text{is_holiday}) + \beta_4(\text{is_school_break}) + \beta_5(\text{Temperature}) + \beta_6(\text{Precipitation}) + \beta_7(\text{is_snow}) + \beta_8(\text{Season}) + \beta_9(\text{Lanes}) + \beta_10(\text{speed_limit}) + \epsilon$$
+
+<div style="clear: both;"></div>
+
+**Table 5.  Overview of Variables Used in the Regression Model**
+```{r regression_model_table, include = TRUE, echo = TRUE}
+regression_variables_table <- data.frame(
+  Variable = c(
+    "total_vehicles",
+    "hour",
+    "is_weekend",
+    "is_public_holiday",
+    "is_school_break",
+    "Temperature_mean",
+    "Precipitation",
+    "snow_status",
+    "season",
+    "lanes",
+    "speed_limit"
+  ),
+  Type = c(
+    "Continuous",
+    "Categorical",
+    "Binary (0/1)",
+    "Binary (0/1)",
+    "Binary (0/1)",
+    "Continuous",
+    "Continuous",
+    "Binary",
+    "Categorical",
+    "Categorical",
+    "Categorical"
+  ),
+  Description = c(
+    "Hourly traffic volume recorded by Zurich traffic sensors, used as the independent variable to assess how traffic intensity relates to temporal, weather, and infrastructure characteristics.",
+    "Hour of day, included as a categorical factor to avoid imposing a linear time structure on traffic patterns.",
+    "Indicator variable distinguishing weekdays from weekends.",
+    "Indicator for officially recognized public holidays.",
+    "Indicator for school vacation periods.",
+    "Mean hourly air temperature.",
+    "Hourly precipitation amount.",
+    "Indicator distinguishing freezing-risk conditions from above-freezing conditions.",
+    "Season of the year (Winter, Spring, Summer, Fall).",
+    "Number of lanes on the street (OSM-derived).",
+    "Posted speed limit of the street (OSM-derived)."
+  )
+)
+
+kbl(regression_variables_table, 
+    align = c("l","l","l")) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed"),
+    position = "center"
+  )
+```
+<div style="clear: both;"></div>
+
+**Model 1. Traffic Vehicle Volume Multivariate Linear Regression**
+```{r Multiple_Regression_Model, include = TRUE, echo = TRUE}
+#1. Editing the final data set for Linear Regression Model
+traffic_data <- traffic_data %>% 
+  mutate(hour = hour(timestamp),
+         snow_status = ifelse(Temperature_mean <= 0, 1, 0),
+         season = case_when(
+           month(timestamp) %in% c(12,1,2) ~ "Winter",
+           month(timestamp) %in% c(3,4,5) ~ "Spring",
+           month(timestamp) %in% c(6,7,8) ~ "Summer",
+           month(timestamp) %in% c(9,10,11) ~ "Fall"
+         ))
+
+
+#####
+
+
+#2. Excecuting the model
+traffic_vehicle_lm <- lm(total_vehicles ~ 
+   factor(hour) +
+   is_weekend +
+   is_public_holiday +
+   is_school_break +
+   Temperature_mean +
+   Precipitation +
+   snow_status +
+   season +
+   lanes +
+   speed_limit,
+   data = traffic_data)
+summary(traffic_vehicle_lm)
+```
+<div style="clear: both;"></div>
+
+### A. Interpreting the model
+
+#### 1) Findings
+
+*Temporal Impacts*
+a. _Rush Hour_: The 17:00 (5:00 PM) hour has the highest impact, adding 442 vehicles compared to the midnight baseline. The 08:00 (8:00 AM) hour adds 305 vehicles.
+b. _Public Holidays_: These reduce traffic by 82 vehicles on average.
+c. _Weekends_: These reduce traffic by 60 vehicles compared to workdays.
+d. _School Breaks_: These days reduce traffic by 28 compared to regular workdays.
+
+*Weather Impacts*
+a. _Precipitation_: The effect of precipitation was not statistically significant (p-value: 0.15), so the impact is not significant in changing traffic for this model.
+b. _Temperature below 0_: When the temperature is 0°C or below, traffic drops by 26 vehicles. This impact is statistically significant vs when precipitation is above 0.
+c. _Seasonality_: Winter is the quietest season (-9 vehicles). Summer is the busiest (+5). Fall is the baseline. They are all statistically significant for the change in traffic.
+
+*Infrastructural Impacts*
+a. _Lane number_: Each additional lane adds about 12 vehicles to the total volume.
+b. _Speed limit_: For every 1 km/h increase in the speed limit, traffic volume increases by approximately 8 vehicles. This could mean that roads with higher speed handle more volume than smaller roads. This doesn't necessarily imply traffic volume.
+
+
+##### Model Accuracy
+The R-squared of this model is 0.23 which means ~23% of variation in traffic volume can be explained by this model. This is predictable as time, infrastructure, and weather can only explain so much as to why the residents of Zurich go out. Other factors such as road constructions, road accidents, or special events - such as concerts or sports games - have an impact on the amount of cars out on the road.
+
+
+## V. Limitations
+Several limitations should be considered when interpreting the results:
+
+  1. **Traffic volume is a proxy for volume exposure, not travel time.** High volume does not always imply delay; travel time is influenced by signals, bottlenecks, incidents, and roadworks not captured in this data set.
+
+  2. **OpenStreetMap infrastructure attributes are incomplete.** Lane counts and speed limits are missing for many streets due to incomplete tagging. These variables are therefore interpreted as approximations for road infrastructure impacts.
+
+  3. **Weather is spatially simplified.** Weather values come from a station-based observation and may not capture micro-climates (e.g., shaded roads, elevation differences, local precipitation pockets) across the full city network. Additionally, daylight is not included in the analysis which could be a potential factor which impact is hiddenly captured through precipitation/rain impacts.
+
+  4. **No causal identification.** The regression model estimates associations. Unobserved confounders (construction, crashes, school breaks, public events, daylight) may be predictors that we didn't account for but also influence traffic volume.Traffic is influenced by many behavioral and external factors, so an R-squared of ~23% is not surprising even with statistically significant impacts of our chosen variables.
+
+
+## VI. Results and  Recommendations
+
+This analysis provided the data necessary to identify traffic behavior patterns and factors that may influence them. The purpose was to provide recommendations to delivery companies operating in the metropolitan area of Zurich.
+
+After visualizing the data and running our models we can conclude the following from our initial hypothesis:
+
+*H1*. Traffic volume is time-dependent. it varies substantially from hour to hour and the structure is different depending on the day of the week/year. There are indeed traffic volume peaks in the morning and in the evening for weekdays, weekends and public holidays see only an evening peak suggesting slower mornings. Sschool breaks  do reduce traffic volume, however, the behavior pattern and presence of volume peaks continue to occur.
+
+*H2*. Weather variables - such as precipitation - unlike expected don't always reduce traffic volume. Precipitation itself doesn't have a significant effect on traffic volume at all, and this can be seen in our regression model. There are other factors such as the time of the day or the year that influence the pattern of drivers in the streets. For seasons when rainfall is more prevalent (spring and fall) rain doesn't have a negative day-round. For fall since the days begin to get shorter, volume is seen to be lower on clear days. For summer and spring the variation is not as pronounced. For winter, it can be seen that the effects of snow are greater than that of liquid precipitation, while precipitation doesn't have a significant effect, snow reduces traffic volume by ~24 vehicles and this value is statistically significant. This means that snow does change the behavior of traffic.
+
+*H3*. While visually speaking, infrastrucutre doesn't seem to have a clear impact on traffic volume, after running our model it can be seen that both lanes and speed limit actually have a significant effect on traffic volume values. The impact, however, as epxpected from the visual. One additional lane adds on average around 2 cars and speed limit increases add 8 cars to traffic volume. These small numbers affirm the correlation seen in the graphs above. However, given data incompleteness and nature of the variable traffic volume, one cannot assume that higher volume means more delay time for a commuter, especially if the change in volume is as low as 2-8 vehicles.
+
+
+We also provided the following responses for delivery companies to consider:
+
+**Scheduling:** For peak hours (7-9 and 16-18 for weekdays and 15-18 for weekends) plan for a lower delivery/hour ratio if possible prevent scattered delivery routes at those times. School breaks should allow for a higher delivery/hour ratio and so would weekends. Hghest rate could be achieved during public holidays but these should be avoided if the overtime costs surpass the revenue from extra deliveries.
+
+**Weather**: Planning should not change around precipitation but snow can provide lighter traffic days. However, businesses should consider slower driving times due to caution in the street rather than lower volume. Re-routing plans should be set in place for if smaller roads are inaccessible due to snow. Customer communication should be key in these days to level-set the expectations for missed deliveries.
+
+**Routing**: Road structure should be considered when planning delivery schedules but they shouldn't be the center. While taking alternate "bigger" or "smaller" routes can improve the amount of traffic encountered, it does not necessarily guarantee a faster delivery or optimized route that can increase deliveries/hour.
+
+
+Overall, the combined use of traffic counts, weather observations, and open geographic infrastructure data provides a practical, data-driven basis for improving delivery planning and operational resilience in an urban setting.
+
+
+## VII. Conclusion
+
+In summary, this analysis expose how urban traffic in Zurich follows a time-driven rythm that is resilient to many external factors such as weather and infrastructure. Comparing our different insights, the violin graph showed that work and school are better predictors for traffic volume than precipitation, seasonality, or infrastructure. This can also be inferred by looking at the coefficients of our regression model where hourly changes increase vehicle volume by hundreds of vehicles compared to the lower tenths for seasons and marginal changes for infrastructure. 
+
+For delivery companies, this means that while weather and infrastructure considerations are always good to account for, their planning should be more focused on a model that predicts surges of volume for the work and school commutes and the volatility of weekend activities. This means that routing efficiency should be planned thorugh optimizing time rather than road selection and weather contingency plans.
+
+By leveraging this temporal, meteorological, and infrastructural data, businesses can ensure an optimal plan that allows them to meet their efficiency goals.
+
+## VIII. Apendices
+
+### Use of Generative AI
+
+We used generative AI throughout the development of our report. Mainly for the following:
+* Debugging R syntax errors.
+* Suggesting alternative ggplot visualizations to ensure variety of visuals
+* Further learning and improvement of R Markdown structure, HTML formatting, and knitting procedure.
+
+Generative AI was <u>_**not**_</u> used to produce invented data, results, interpretations or write content.
+
