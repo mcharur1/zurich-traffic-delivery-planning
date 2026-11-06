@@ -6,6 +6,8 @@
 
 Course project for the *R Bootcamp* (MSc Applied Data Science & AI). We analyse hourly road traffic counts in Zurich for 2024 to support delivery scheduling, combining traffic, road infrastructure, weather and calendar data.
 
+**[View the report](https://mcharur1.github.io/zurich-traffic-delivery-planning/report/zurich-traffic-report.html)**
+
 ## Questions
 
 1. When do intraday and weekly traffic peaks occur?
