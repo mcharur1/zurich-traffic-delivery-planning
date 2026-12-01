@@ -4,7 +4,7 @@
 ![ggplot2](https://img.shields.io/badge/ggplot2-276DC3?style=flat-square) 
 ![sf](https://img.shields.io/badge/sf-276DC3?style=flat-square)
 
-Course project for the *R Bootcamp* (MSc Applied Data Science & AI). We analyse hourly road traffic counts in Zurich for 2024 to support delivery scheduling, combining traffic, road infrastructure, weather and calendar data.
+In this project, I analyse hourly road traffic counts in Zurich for 2024 to support delivery scheduling, combining traffic, road infrastructure, weather and calendar data.
 
 **[View the report](https://mcharur1.github.io/zurich-traffic-delivery-planning/report/zurich-traffic-report.html)**
 
